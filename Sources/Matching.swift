@@ -79,6 +79,8 @@ final class Engine: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate {
     private var mode = Phase.idle
     private var system = false  // this scan is for sudo or screen unlock
     private var run = 0
+    private var lastFace = Date()  // enrollment hints: when a usable face was last seen
+    private var hint = ""          // enrollment hints: the text last pushed to the notch
     private var enrolled: [[Float]] = []  // loaded from disk when each scan starts
     private var centroid: [Float] = []    // recorded only, to compare against the nearest template
     private var samples: [[Float]] = []
@@ -90,6 +92,8 @@ final class Engine: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate {
 
     init(ui: UI) {
         self.ui = ui
+        super.init()
+        ui.camera = session
         UserDefaults.standard.register(defaults: ["threshold": defaultThreshold, "live": defaultLive, "recordFrames": false])
     }
 
@@ -115,6 +119,7 @@ final class Engine: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate {
     /// Call on main with `.scanning` or `.enrolling`. `done` gets the result on main.
     func start(_ phase: Phase, text: String? = nil, timeout: TimeInterval? = nil, system: Bool = false, done: ((AuthResult) -> Void)? = nil) {
         ui.progress = 0
+        ui.enrollment = phase == .enrolling
         ui.text = text ?? (phase == .enrolling ? "고개를 천천히 움직이세요" : "얼굴 인식 중")
         ui.phase = phase
         guard FaceModels.available else { return abort(done, .failure, "얼굴 모델을 불러오지 못함") }
@@ -129,8 +134,11 @@ final class Engine: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate {
                     else { return self.abort(done, .cameraUnavailable, "내장 카메라를 찾을 수 없음") }
                     let output = AVCaptureVideoDataOutput()
                     output.setSampleBufferDelegate(self, queue: self.frames)
+                    // One commit: the enrollment preview layer may attach from main while this runs.
+                    self.session.beginConfiguration()
                     self.session.addInput(input)
                     self.session.addOutput(output)
+                    self.session.commitConfiguration()
                 }
                 self.session.startRunning()
                 self.frames.sync {
@@ -139,6 +147,8 @@ final class Engine: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate {
                     self.best = .infinity
                     self.tally = ScanTally()
                     self.system = system
+                    self.lastFace = Date()
+                    self.hint = Engine.moveHint
                     if phase == .scanning {
                         // Read now, not at launch, so the latest enrollment or install counts.
                         self.enrolled = system ? TemplateStore.protected : self.store.load()
@@ -167,10 +177,23 @@ final class Engine: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate {
         autoreleasepool { handle(buffer) }
     }
 
+    private static let moveHint = "고개를 천천히 움직이세요"
+
+    /// Frames queue, enrollment only. Pushes to the notch only when the text changes.
+    private func setHint(_ text: String) {
+        guard mode == .enrolling, text != hint else { return }
+        hint = text
+        // Phase check: a late hint must not overwrite the result text that ends the enrollment.
+        DispatchQueue.main.async { if self.ui.phase == .enrolling { self.ui.text = text } }
+    }
+
     private func handle(_ buffer: CMSampleBuffer) {
-        guard mode != .idle, let pixels = CMSampleBufferGetImageBuffer(buffer),
-              let face = FaceModels.read(CIImage(cvPixelBuffer: pixels), handler: VNImageRequestHandler(cvPixelBuffer: pixels))
-        else { return }
+        guard mode != .idle, let pixels = CMSampleBufferGetImageBuffer(buffer) else { return }
+        guard let face = FaceModels.read(CIImage(cvPixelBuffer: pixels), handler: VNImageRequestHandler(cvPixelBuffer: pixels)) else {
+            if Date().timeIntervalSince(lastFace) >= 1 { setHint("얼굴을 원 안에 맞춰 주세요") }
+            return
+        }
+        lastFace = Date()
         // NaN or junk in UserDefaults fails closed: every comparison with NaN is false.
         let live = face.live >= max(UserDefaults.standard.float(forKey: "live"), system ? defaultLive : liveFloor)
 
@@ -184,10 +207,13 @@ final class Engine: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate {
             if tally.passed { finish(.success, "인식 완료") }
         } else if !live {
             tally.spoofs += 1  // a photo must not become the enrolled face
+            setHint("실제 얼굴을 보여 주세요")
             FrameLog.frame(run: run, mode: mode, face, distance: nil, centroid: nil, verdict: "spoof")
         } else if Date().timeIntervalSince(lastSample) <= 0.25 {  // spaced out so the samples cover head movement
+            setHint(Engine.moveHint)
             FrameLog.frame(run: run, mode: mode, face, distance: nil, centroid: nil, verdict: "skip")
         } else {
+            setHint(Engine.moveHint)
             lastSample = Date()
             FrameLog.frame(run: run, mode: mode, face, distance: nil, centroid: nil, verdict: "sample")
             samples.append(face.embedding)
